@@ -1,8 +1,14 @@
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
 
 const PORT = process.env.PORT || 3000;
 const CHANNEL_ID = (process.env.CHANNEL_ID || '').trim();
+// Yayının linki və ya video ID-si (istəyə görə)
+const VIDEO = (process.env.VIDEO_ID || '').trim();
+let videoFromPanel = '';
+const VIDEO_ID = VIDEO.match(/(?:v=|youtu\.be\/|\/live\/|^)([\w-]{11})(?![\w-])/)?.[1];
 const BG_URL = process.env.BG_URL || '';
 const MAX_MIN = Number(process.env.MAX_MINUTES || 10);
 const MAX_QUEUE = 30;
@@ -17,9 +23,22 @@ const state = { status: 'Başlayır...', current: null, queue: [] };
 const clients = new Set();
 let yt = null; // { key, version }
 let seq = 0;
+let useDefaultChat = false;
+
+// Mahnı, qaldığı yer və sıra fayla yazılır
+const SAVE = `${process.env.RAILWAY_VOLUME_MOUNT_PATH || '.'}/state.json`;
+try {
+  const old = JSON.parse(readFileSync(SAVE, 'utf8'));
+  state.current = old.current; state.queue = old.queue; videoFromPanel = old.video || '';
+  seq = Math.max(0, old.current?.id || 0, ...old.queue.map(q => q.id));
+} catch {}
+function save() {
+  try { writeFileSync(SAVE, JSON.stringify({ current: state.current, queue: state.queue, video: videoFromPanel })); }
+  catch (e) { console.error('Yadda saxlanmadı:', e.message); }
+}
 
 const publicState = () => JSON.stringify({ ...state, bg: BG_URL });
-const broadcast = () => clients.forEach(r => r.write(`data: ${publicState()}\n\n`));
+const broadcast = () => save() || clients.forEach(r => r.write(`data: ${publicState()}\n\n`));
 const setStatus = s => { if (state.status !== s) { state.status = s; console.log(s); broadcast(); } };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -36,30 +55,37 @@ async function api(path, body) {
     body: JSON.stringify({ context: { client: { clientName: 'WEB', clientVersion: yt.version } }, ...body }),
     signal: AbortSignal.timeout(15000)
   });
-  if (!r.ok) throw new Error(`YouTube API ${r.status}`);
+  if (!r.ok) {
+    const info = await r.json().catch(() => null);
+    throw new Error(`YouTube API ${r.status} (${path}): ${info?.error?.message || ''}`);
+  }
   return r.json();
 }
 
 // Kanalın canlı yayınını və çat açarını tapır
 async function findChat() {
-  const page = await getText(`https://www.youtube.com/channel/${CHANNEL_ID}/live`);
-  const videoId = page.match(/<link rel="canonical" href="https:\/\/www\.youtube\.com\/watch\?v=([\w-]{11})"/)?.[1];
-  if (!videoId) return null;
+  let videoId = videoFromPanel || VIDEO_ID;
+  if (!videoId) {
+    const page = await getText(`https://www.youtube.com/channel/${CHANNEL_ID}/live`);
+    videoId = page.match(/<link rel="canonical" href="https:\/\/www\.youtube\.com\/watch\?v=([\w-]{11})"/)?.[1];
+  }
+  if (!videoId) return console.log('Kanalda canlı yayın tapılmadı');
+  console.log('Yayın:', videoId);
 
   const html = await getText(`https://www.youtube.com/live_chat?is_popout=1&v=${videoId}`);
   const key = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/)?.[1];
   const version = html.match(/"INNERTUBE_CLIENT_VERSION":"([^"]+)"/)?.[1];
   const raw = html.match(/(?:var ytInitialData|window\["ytInitialData"\])\s*=\s*(\{.+?\});\s*<\/script>/s)?.[1];
-  if (!key || !version || !raw) return null;
+  if (!key || !version || !raw) return console.log('Çat səhifəsi oxunmadı (YouTube bloklaya bilər)');
   yt = { key, version };
 
   const chat = JSON.parse(raw).contents?.liveChatRenderer;
-  if (!chat) return null;
+  if (!chat) return console.log('Bu videoda canlı çat yoxdur');
   // "Live chat" (bütün mesajlar), yoxdursa "Top chat"
   const all = chat.header?.liveChatHeaderRenderer?.viewSelector?.sortFilterSubMenuRenderer
     ?.subMenuItems?.[1]?.continuation?.reloadContinuationData?.continuation;
   const first = Object.values(chat.continuations?.[0] || {})[0]?.continuation;
-  return all || first || null;
+  return (useDefaultChat ? first || all : all || first) || null;
 }
 
 function findAll(obj, name, out = []) {
@@ -102,22 +128,39 @@ async function handleMessage(m) {
   const user = m.authorName?.simpleText || 'İzləyici';
   if (state.queue.filter(s => s.user === user).length >= 3) return;
 
+  console.log('Sifariş gəldi:', query);
   const song = await search(query);
-  if (!song) return;
+  if (!song) return console.log('Axtarış nəticə vermədi:', query);
+  console.log('Tapıldı:', song.title);
   state.queue.push({ ...song, id: ++seq, user, avatar: m.authorPhoto?.thumbnails?.at(-1)?.url || '' });
   if (!state.current) next(); else broadcast();
 }
 
+const env_secret = (process.env.GOOGLE_CLIENT_SECRET || '').trim();
+
+// Yayım panelindən gələn imzalı video ID-si
+function fromPanel(q) {
+  const [id, time, sig] = ['id', 'time', 'sig'].map(k => q.get(k) || '');
+  if (!env_secret || !/^[\w-]{11}$/.test(id) || !(Math.abs(Date.now() - Number(time)) < 300000)) return false;
+  const good = createHmac('sha256', env_secret).update(`${id}.${time}`).digest('hex');
+  if (sig.length !== good.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(good))) return false;
+  videoFromPanel = id;
+  save();
+  console.log('Paneldən yeni yayın:', id);
+  return true;
+}
+
 async function chatLoop() {
-  if (!/^UC[\w-]{22}$/.test(CHANNEL_ID)) return setStatus('CHANNEL_ID düzgün deyil (UC ilə başlamalıdır)');
+  if (!VIDEO_ID && !env_secret && !/^UC[\w-]{22}$/.test(CHANNEL_ID)) return setStatus('CHANNEL_ID düzgün deyil (UC ilə başlamalıdır)');
   const seen = new Set();
   const startedAt = Date.now() * 1000; // köhnə mesajları sayma
   for (;;) {
     try {
       let continuation = await findChat();
-      if (!continuation) { setStatus('Canlı yayın gözlənilir...'); await sleep(30000); continue; }
+      if (!continuation) { setStatus('Canlı yayın gözlənilir...'); await sleep(10000); continue; }
       setStatus('Çata qoşuldu');
-      while (continuation) {
+      const watching = videoFromPanel;
+      while (continuation && watching === videoFromPanel) {
         const data = await api('live_chat/get_live_chat', { continuation });
         const chat = data.continuationContents?.liveChatContinuation;
         if (!chat) break;
@@ -125,6 +168,7 @@ async function chatLoop() {
           const m = a.addChatItemAction?.item?.liveChatTextMessageRenderer;
           if (!m || seen.has(m.id) || Number(m.timestampUsec) < startedAt) continue;
           seen.add(m.id);
+          console.log('Çat mesajı alındı');
           if (seen.size > 2000) seen.delete(seen.values().next().value);
           await handleMessage(m).catch(e => console.error('Mahnı tapılmadı:', e.message));
         }
@@ -134,6 +178,7 @@ async function chatLoop() {
       }
     } catch (e) {
       console.error(e.message);
+      if (e.message.includes('get_live_chat')) useDefaultChat = !useDefaultChat;
       setStatus('Bağlantı kəsildi, yenidən cəhd edilir...');
     }
     await sleep(10000);
@@ -144,7 +189,7 @@ http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname === '/events') {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' });
-    res.write(`data: ${publicState()}\n\n`);
+    res.write(`retry: 1000\ndata: ${publicState()}\n\n`);
     clients.add(res);
     req.on('close', () => clients.delete(res));
     return;
@@ -152,6 +197,17 @@ http.createServer(async (req, res) => {
   if (url.pathname === '/next' && req.method === 'POST') {
     if (state.current && String(state.current.id) === url.searchParams.get('id')) next();
     return res.writeHead(204).end();
+  }
+  if (url.pathname === '/pos' && req.method === 'POST') {
+    const t = Number(url.searchParams.get('t'));
+    if (state.current && String(state.current.id) === url.searchParams.get('id') && t > (state.current.position || 0)) {
+      state.current.position = t;
+      save();
+    }
+    return res.writeHead(204).end();
+  }
+  if (url.pathname === '/video' && req.method === 'POST') {
+    return res.writeHead(fromPanel(url.searchParams) ? 204 : 403).end();
   }
   if (url.pathname === '/') {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
